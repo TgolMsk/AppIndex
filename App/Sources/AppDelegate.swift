@@ -16,8 +16,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let corner = CornerWatcher()
     private var statusItem: NSStatusItem?
     private var launched = false
+    /// 开机自启的时刻
+    private var loginLaunch: Date?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // 这个事件过了启动阶段就读不到了
+        if Self.startedAtLogin { loginLaunch = .now }
         buildMenu()
         library.start()
         panel.openSettings = { [weak self] tab in self?.showSettings(tab) }
@@ -30,6 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settings.startOrganize = { [weak self] in self?.panel.show(); self?.panel.startOrganize() }
         if Preferences.shared.provider?.isCommandLine == true { Task { await ShellEnvironment.shared.load() } }
         updateStatusItem()
+        Preferences.shared.onDockIconChange = { [weak self] in self?.updateDockIcon() }
         Preferences.shared.onStatusItemChange = { [weak self] in self?.updateStatusItem() }
         // 换了快捷键：提示消掉，菜单上的文字跟着换
         NotificationCenter.default.addObserver(forName: .shortcutChanged, object: nil, queue: .main) { [weak self] _ in
@@ -49,6 +54,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Preferences.shared.onSummonChange = { [weak self] in self?.updateSummon() }
         updateSummon()
         #if DEBUG
+        if UserDefaults.standard.bool(forKey: "docktest") {
+            Task {
+                func front() -> String { NSWorkspace.shared.frontmostApplication?.localizedName ?? "无" }
+                @MainActor func report(_ step: String) { print("\(step)：面板\(panel.isShown ? "开" : "关")，前台 \(front())，本应用\(NSApp.isActive ? "激活" : "未激活")\(NSApp.isHidden ? "（已隐藏）" : "")，\(panel.focusReport)") }
+                func pause() async { try? await Task.sleep(for: .milliseconds(900)) }
+                await pause(); report("启动后（程序坞图标 \(NSApp.activationPolicy() == .regular ? "有" : "无")）")
+                panel.dismiss(); await pause(); report("收起")
+                // 下面几步之间由外面执行 open，发来的事件和点程序坞一样
+                try? await Task.sleep(for: .seconds(3)); report("第一次点图标")
+                panel.press("\u{1B}", 53); await pause(); report("按 Esc")
+                try? await Task.sleep(for: .seconds(3)); report("第二次点图标")
+                panel.toggle(); await pause(); report("快捷键收起")
+                panel.toggle(); await pause(); report("快捷键呼出")
+                panel.toggle(); await pause(); report("快捷键收起")
+                settings.show(nil); await pause(); report("打开设置")
+                settings.close(); await pause(); report("关掉设置")
+                exit(0)
+            }
+            return
+        }
         if UserDefaults.standard.bool(forKey: "showtest") {
             Task {
                 for _ in 1...5 {
@@ -86,7 +111,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         #endif
         // 开机自动启动时不弹出来，用户自己打开时才显示
-        if !Self.startedAtLogin { panel.show() }
+        if loginLaunch == nil { panel.show() }
     }
 
     #if DEBUG
@@ -105,6 +130,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     static var startedAtLogin: Bool {
         guard let event = NSAppleEventManager.shared().currentAppleEvent, event.eventID == kAEOpenApplication else { return false }
         return event.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+    }
+
+    /// 从 ⌘Tab 切过来时没有任何窗口，把面板拿出来
+    func applicationDidBecomeActive(_ notification: Notification) {
+        // 开机自启时系统可能顺手激活一下，不能把面板盖到桌面上
+        if let loginLaunch, Date.now.timeIntervalSince(loginLaunch) < 10 { return }
+        guard launched, Preferences.shared.showsDockIcon, NSApp.modalWindow == nil, !panel.isShown,
+              !NSApp.windows.contains(where: { $0.isVisible && $0.styleMask.contains(.titled) }) else { return }
+        panel.show()
+    }
+
+    /// 程序坞图标的右键菜单
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let menu = NSMenu()
+        menu.addItem(withTitle: "打开索引", action: #selector(showPanel), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "AI 整理分类…", action: #selector(organize), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "设置…", action: #selector(openSettings), keyEquivalent: "").target = self
+        return menu
+    }
+
+    private func updateDockIcon() {
+        NSApp.setActivationPolicy(Preferences.shared.showsDockIcon ? .regular : .accessory)
+        // 切换显示方式会丢焦点，把设置窗口拿回前面
+        DispatchQueue.main.async { [weak self] in self?.settings.show(nil) }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {

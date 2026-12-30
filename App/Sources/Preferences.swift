@@ -48,6 +48,8 @@ final class Preferences {
     @ObservationIgnored var onStatusItemChange: (() -> Void)?
 
     var shortcut: Shortcut { didSet { save(shortcut, "shortcut") } }
+    var showsDockIcon: Bool { didSet { store.set(showsDockIcon, forKey: "showsDockIcon"); onDockIconChange?() } }
+    @ObservationIgnored var onDockIconChange: (() -> Void)?
     var showsStatusItem: Bool { didSet { store.set(showsStatusItem, forKey: "showsStatusItem"); onStatusItemChange?() } }
     var provider: AIProvider? { didSet { store.set(provider?.rawValue, forKey: "ai.provider") } }
     var baseURLs: [String: String] { didSet { store.set(baseURLs, forKey: "ai.baseURLs") } }
@@ -67,6 +69,7 @@ final class Preferences {
         func read<T: Decodable>(_ key: String) -> T? { store.data(forKey: key).flatMap { try? JSONDecoder().decode(T.self, from: $0) } }
         let store = UserDefaults.standard
         shortcut = read("shortcut") ?? .standard
+        showsDockIcon = store.object(forKey: "showsDockIcon") as? Bool ?? true
         showsStatusItem = store.object(forKey: "showsStatusItem") as? Bool ?? true
         provider = store.string(forKey: "ai.provider").flatMap(AIProvider.init)
         baseURLs = store.dictionary(forKey: "ai.baseURLs") as? [String: String] ?? [:]

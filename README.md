@@ -25,7 +25,7 @@ A fast, category-first app launcher for macOS 26, with pinyin search and AI-assi
 
 1. 从 [Releases](https://github.com/TgolMsk/AppIndex/releases/latest) 下载 `AppIndex-版本号.zip` 并解压
 2. 把「索引」拖进「应用程序」文件夹，然后打开
-3. 之后按 <kbd>⌥</kbd> <kbd>`</kbd> 打开面板，快捷键可以在设置里改，也可以在设置里开启屏幕角或 F4 键
+3. 之后点程序坞图标，或按 <kbd>⌥</kbd> <kbd>`</kbd> 打开面板，快捷键可以在设置里改，也可以在设置里开启屏幕角或 F4 键
 
 第一次打开要花几秒准备图标，之后不用再等。
 

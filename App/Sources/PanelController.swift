@@ -27,6 +27,7 @@ final class PanelModel {
     /// 只有真正的面板才记排版位置，离屏截图不记
     @ObservationIgnored var remembersLayout = false
     @ObservationIgnored var hide: () -> Void = {}
+    @ObservationIgnored var dismiss: () -> Void = {}
     @ObservationIgnored var openSettings: (SettingsTab?) -> Void = { _ in }
 
     static let baseSize = CGSize(width: 1400, height: 860)
@@ -161,7 +162,7 @@ final class PanelModel {
     func setHidden(_ app: AppRecord) { justHidden = app; library.setHidden(app, true) }
     func unhide(_ app: AppRecord) { justHidden = nil; library.setHidden(app, false) }
 
-    func escape() { if searching { query = "" } else { hide() } }
+    func escape() { if searching { query = "" } else { dismiss() } }
     func organize() { if ai.configured { ai.start() } else { openSettings(.ai) } }
     func reset() { query = ""; selection = nil; reviewing = false; justHidden = nil; commandHeld = false }
 
@@ -171,20 +172,21 @@ final class PanelModel {
         hide()
         let running = NSWorkspace.shared.runningApplications.compactMap { $0.bundleURL?.resolvingSymlinksInPath().path }
         if let reason = AppRemoval.obstacle(path: app.path, ownPath: Bundle.main.bundlePath, running: running) {
-            if Self.ask("删不了「\(app.name)」", reason, confirm: "在访达中显示", cancel: "好") { revealInFinder(app) }
+            if Self.ask("删不了「\(app.name)」", reason, confirm: "在访达中显示", cancel: "好") { revealInFinder(app) } else { NSApp.yieldFocusIfIdle() }
             return
         }
         if AppRemoval.needsFinder(path: app.path) {
-            if Self.ask("「\(app.name)」要在访达里删除", "它归系统管理员所有，索引没有权限移动它。访达会让你输入密码。", confirm: "在访达中显示", cancel: "取消") { revealInFinder(app) }
+            if Self.ask("「\(app.name)」要在访达里删除", "它归系统管理员所有，索引没有权限移动它。访达会让你输入密码。", confirm: "在访达中显示", cancel: "取消") { revealInFinder(app) } else { NSApp.yieldFocusIfIdle() }
             return
         }
-        guard Self.ask("把「\(app.name)」移到废纸篓？", "\((app.path as NSString).abbreviatingWithTildeInPath)\n\n只移除应用本身，它的数据会保留。可以从废纸篓放回原处。", confirm: "移到废纸篓", cancel: "取消", destructive: true) else { return }
+        guard Self.ask("把「\(app.name)」移到废纸篓？", "\((app.path as NSString).abbreviatingWithTildeInPath)\n\n只移除应用本身，它的数据会保留。可以从废纸篓放回原处。", confirm: "移到废纸篓", cancel: "取消", destructive: true) else { NSApp.yieldFocusIfIdle(); return }
         Task {
-            guard let problem = await library.trash(app) else { return }
+            // 失败时还要再弹一个框，所以等有了结果再交还焦点
+            guard let problem = await library.trash(app) else { NSApp.yieldFocusIfIdle(); return }
             if Self.ask("没有移走「\(app.name)」", "\(problem)\n\n如果是权限问题：在「系统设置 → 隐私与安全性 → App 管理」里允许索引，或者在访达里删除。",
                         confirm: "打开系统设置", cancel: "好") {
                 NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles")!)
-            }
+            } else { NSApp.yieldFocusIfIdle() }
         }
     }
 
@@ -201,6 +203,14 @@ final class PanelModel {
         }
         NSApp.activate()
         return alert.runModal() == .alertFirstButtonReturn
+    }
+}
+
+extension NSApplication {
+    /// 一个窗口都没开时让出前台。索引留在前台会让用户打字没反应
+    func yieldFocusIfIdle() {
+        guard !windows.contains(where: { $0.isVisible && ($0.styleMask.contains(.titled) || $0 is IndexPanel) }) else { return }
+        hide(nil)
     }
 }
 
@@ -244,13 +254,14 @@ final class PanelController: NSObject, NSWindowDelegate {
         panel.title = "索引"
         panel.delegate = self
         model.remembersLayout = true
-        panel.close_ = { [weak self] in self?.hide() }
+        panel.close_ = { [weak self] in self?.dismiss() }
         panel.quick = { [weak self] n in self?.model.openQuick(n) }
         NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
             MainActor.assumeIsolated { self?.model.commandHeld = event.window === self?.panel && event.modifierFlags.contains(.command) }
             return event
         }
         model.hide = { [weak self] in self?.hide() }
+        model.dismiss = { [weak self] in self?.dismiss() }
         model.openSettings = { [weak self] in self?.openSettings($0) }
         let host = NSHostingView(rootView: IndexView(model: model))
         host.sizingOptions = []
@@ -279,10 +290,20 @@ final class PanelController: NSObject, NSWindowDelegate {
         if panel.frame != frame { panel.setFrame(frame, display: false) }
     }
 
-    func toggle() { panel.isVisible && panel.isKeyWindow ? hide() : show() }
+    func toggle() { panel.isVisible && panel.isKeyWindow ? dismiss() : show() }
+
+    /// 用户自己收起面板。有程序坞图标时索引可能是前台应用，要把焦点还给原来的应用
+    func dismiss() {
+        hide()
+        NSApp.yieldFocusIfIdle()
+    }
+
+    var isShown: Bool { panel.isVisible }
 
     func show() {
         let begin = ContinuousClock.now
+        // 上次收起时整个应用被隐藏过，先恢复，不然面板出不来
+        if NSApp.isHidden { NSApp.unhideWithoutActivation() }
         let mouse = NSEvent.mouseLocation
         fit(to: NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main)
         model.library.checkEnvironment()
@@ -309,6 +330,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     var isVisible: Bool { panel.isVisible }
     /// 直接把按键交给面板，不经过全局事件
     var frameSize: CGSize { panel.frame.size }
+    var focusReport: String { "键盘焦点窗口\(panel.isKeyWindow ? "是" : "否")，输入焦点 \(panel.firstResponder.map { String(describing: type(of: $0)) } ?? "无")" }
     func press(_ characters: String, _ code: UInt16, command: Bool = false) {
         if command {
             let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,

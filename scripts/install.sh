@@ -10,7 +10,8 @@ if ! xcodebuild -project AppIndex.xcodeproj -scheme AppIndex -configuration Rele
 fi
 APP="build/dd/Build/Products/Release/索引.app"
 codesign --verify --strict "$APP"
-if pgrep -f "/Applications/索引.app/Contents/MacOS/" > /dev/null; then echo "索引正在运行，请先退出再安装"; exit 1; fi
+# 只匹配命令行以这个路径开头的进程，不然会把命令里带这段文字的终端也算进去
+if pgrep -f "^/Applications/索引.app/Contents/MacOS/索引( |$)" > /dev/null; then echo "索引正在运行，请先退出再安装"; exit 1; fi
 rm -rf "/Applications/索引.app"
 ditto "$APP" "/Applications/索引.app"
 echo "已安装到 /Applications/索引.app"

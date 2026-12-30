@@ -17,7 +17,14 @@ final class SettingsController: NSObject, NSWindowDelegate {
     /// 分类改名在回车或输入框失焦时才保存，关窗口、切走和退出都不会让它失焦，所以直接通知它
     func commitEditing() { NotificationCenter.default.post(name: .commitEdits, object: nil) }
     func windowDidResignKey(_ notification: Notification) { commitEditing() }
-    func windowWillClose(_ notification: Notification) { commitEditing() }
+    func windowWillClose(_ notification: Notification) {
+        commitEditing()
+        // 此刻窗口还算可见，下一轮再判断
+        DispatchQueue.main.async { NSApp.yieldFocusIfIdle() }
+    }
+    #if DEBUG
+    func close() { window?.close() }
+    #endif
 
     var view: some View { SettingsView(model: model, library: library, ai: ai) { [weak self] in self?.window?.close(); self?.startOrganize() } }
 
@@ -70,8 +77,9 @@ private struct GeneralSettings: View {
                     do { try prefs.setLaunchesAtLogin(on) } catch { problem = "没有设置成功：\(error.localizedDescription)" }
                     atLogin = prefs.launchesAtLogin
                 }
+                Toggle("在程序坞显示图标", isOn: $prefs.showsDockIcon)
                 Toggle("在菜单栏显示图标", isOn: $prefs.showsStatusItem)
-            } footer: { Text("关掉菜单栏图标后，用快捷键或从程序坞打开索引，再点右上角的齿轮进入设置。").foregroundStyle(.secondary) }
+            } footer: { Text("两个图标都关掉后，用快捷键呼出索引，或在「应用程序」里再打开一次，点右上角的齿轮进入设置。").foregroundStyle(.secondary) }
             UpdateSection()
         }.formStyle(.grouped)
     }

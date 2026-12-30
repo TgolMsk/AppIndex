@@ -302,13 +302,18 @@ final class Library {
         if UserDefaults.standard.bool(forKey: "showtest") { print("打开 \(app.name)"); return }
         #endif
         NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: app.path), configuration: .init()) { _, error in
-            guard let message = error?.localizedDescription else { return }
+            guard let message = error?.localizedDescription else {
+                // 打开成功后退出前台候选，免得退掉那个应用时焦点落回索引、面板又弹出来
+                Task { @MainActor in NSApp.yieldFocusIfIdle() }
+                return
+            }
             Task { @MainActor in
                 let alert = NSAlert()
                 alert.messageText = "打不开「\(app.name)」"
                 alert.informativeText = message
                 NSApp.activate()
                 alert.runModal()
+                NSApp.yieldFocusIfIdle()
             }
         }
     }

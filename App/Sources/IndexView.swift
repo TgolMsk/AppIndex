@@ -73,26 +73,13 @@ private struct HeaderView: View {
         }
     }
 
+    /// 两排：上面常用（可用 ⌘数字打开），下面最近打开
     @ViewBuilder private var quick: some View {
-        let apps = model.quickApps
-        if !apps.isEmpty {
-            let showsRecent = Preferences.shared.showsRecent
-            HStack(spacing: 10) {
-                QuickTab(title: "常用", on: !showsRecent) { Preferences.shared.showsRecent = false }
-                QuickTab(title: "最近", on: showsRecent) { Preferences.shared.showsRecent = true }
-            }
-            ForEach(Array(apps.enumerated()), id: \.element.id) { i, app in
-                Button { model.open(app) } label: {
-                    AppIcon(icon: model.library.icons[app.path]?.large, size: 52)
-                        .overlay(alignment: .bottomTrailing) {
-                            if model.commandHeld {
-                                Text("\(i + 1)").font(.system(size: 13, weight: .bold)).monospacedDigit().frame(width: 20, height: 20)
-                                    .foregroundStyle(Theme.paper).background(Theme.ink)
-                            }
-                        }
-                }
-                .buttonStyle(.plain).help("\(app.name)（⌘\(i + 1)）").accessibilityLabel(app.name)
-                .contextMenu { AppMenu(model: model, app: app) }
+        let frequent = model.frequentApps, recent = model.recentApps
+        if !frequent.isEmpty || !recent.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                if !frequent.isEmpty { QuickRow(model: model, title: "常用", apps: frequent, numbered: true) }
+                if !recent.isEmpty { QuickRow(model: model, title: "最近", apps: recent, numbered: false) }
             }
         }
     }
@@ -141,14 +128,44 @@ private struct HeaderView: View {
     }
 }
 
-private struct QuickTab: View {
-    let title: String, on: Bool, action: () -> Void
+private struct QuickRow: View {
+    let model: PanelModel, title: String, apps: [AppRecord], numbered: Bool
     var body: some View {
-        Button(action: action) {
-            Text(title).font(.system(size: 15, weight: on ? .semibold : .regular)).foregroundStyle(on ? Theme.ink : Theme.faint)
-                .padding(.vertical, 4).overlay(alignment: .bottom) { Rectangle().fill(on ? Theme.ink : .clear).frame(height: 2) }
-                .contentShape(.rect)
-        }.buttonStyle(.plain).accessibilityAddTraits(on ? .isSelected : [])
+        HStack(spacing: 8) {
+            Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.faint).padding(.trailing, 4)
+            ForEach(Array(apps.enumerated()), id: \.element.id) { i, app in
+                QuickIcon(model: model, app: app, number: numbered ? i + 1 : nil)
+            }
+        }
+    }
+}
+
+private struct QuickIcon: View {
+    let model: PanelModel, app: AppRecord, number: Int?
+    @State private var hoveredAt: Int?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let hovering = hoveredAt == model.hideCount
+        let lifted = hovering && !reduceMotion
+        Button { model.open(app) } label: {
+            AppIcon(icon: model.library.icons[app.path]?.large, size: 36)
+                .scaleEffect(lifted ? 1.18 : 1)
+                .offset(y: lifted ? -2 : 0)
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(Theme.red).frame(width: hovering ? 22 : 0, height: 2).offset(y: 2)
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if let number, model.commandHeld {
+                        Text("\(number)").font(.system(size: 11, weight: .bold)).monospacedDigit().frame(width: 16, height: 16)
+                            .foregroundStyle(Theme.paper).background(Theme.ink)
+                    }
+                }
+                .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.55), value: hovering)
+        }
+        .buttonStyle(.plain).onHover { hoveredAt = $0 ? model.hideCount : nil }
+        .help(number.map { "\(app.name)（⌘\($0)）" } ?? app.name).accessibilityLabel(app.name)
+        .contextMenu { AppMenu(model: model, app: app) }
     }
 }
 
@@ -262,21 +279,35 @@ private struct BlockView: View {
 private struct AppRow: View {
     let model: PanelModel, app: AppRecord, height: CGFloat
     let selected: Bool, matched: Set<Int>?, dimmed: Bool, searching: Bool
-    @State private var hovering = false
+    /// 记下是第几次打开面板时指到的。面板收起时收不到移出事件，靠这个作废
+    @State private var hoveredAt: Int?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let large = Preferences.shared.largeIcons
+        let hovering = hoveredAt == model.hideCount
+        let active = selected || hovering
+        let moving = active && !reduceMotion
+        let spring: Animation? = reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.6)
         HStack(spacing: 8) {
-            AppIcon(icon: large ? model.library.icons[app.path]?.large : model.library.icons[app.path]?.small, size: large ? 28 : 22)
+            // 放大时换高清图，小图放大会发虚
+            AppIcon(icon: large || active ? model.library.icons[app.path]?.large : model.library.icons[app.path]?.small, size: large ? 28 : 22)
+                .animation(spring) { $0.scaleEffect(moving ? 1.28 : 1) }
             label(matched).font(.system(size: fontSize)).lineLimit(1).minimumScaleFactor(0.88).allowsTightening(true)
+                .animation(spring) { $0.offset(x: moving ? 4 : 0) }
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 6).frame(height: height)
         .foregroundStyle(selected ? (searching ? Color.white : Theme.paper) : Theme.ink)
+        // 选中条和文字颜色立即切换：渐变过程中名字会看不清
         .background(selected ? (searching ? Theme.red : Theme.ink) : matched != nil ? Theme.mark : hovering ? Theme.hover : .clear)
+        .overlay(alignment: .leading) {
+            Rectangle().fill(Theme.red).frame(width: 3)
+                .animation(spring) { $0.scaleEffect(y: active ? 1 : 0).opacity(active && !(selected && searching) ? 1 : 0) }
+        }
         .opacity(dimmed ? 0.2 : 1)
         .contentShape(.rect)
-        .onHover { hovering = $0 }
+        .onHover { hoveredAt = $0 ? model.hideCount : nil }
         .onTapGesture { model.open(app) }
         .draggable(app.path) { HStack { AppIcon(icon: model.library.icons[app.path]?.small, size: 22); Text(app.name) }.padding(6) }
         .contextMenu { AppMenu(model: model, app: app) }

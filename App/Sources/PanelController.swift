@@ -17,6 +17,8 @@ final class PanelModel {
     var reviewing = false
     /// 按住 ⌘ 时在常用图标上显示数字
     var commandHeld = false
+    /// 面板收起过几次，行和图标据此丢掉上一次的悬停状态
+    private(set) var hideCount = 0
     /// 刚隐藏的应用，可以撤销
     private(set) var justHidden: AppRecord?
     /// 快捷键被别的程序占用了
@@ -31,9 +33,9 @@ final class PanelModel {
     @ObservationIgnored var openSettings: (SettingsTab?) -> Void = { _ in }
 
     static let baseSize = CGSize(width: 1400, height: 860)
-    static let padding = EdgeInsets(top: 26, leading: 32, bottom: 24, trailing: 32)
-    static let headerHeight: CGFloat = 64
-    static let headerGap: CGFloat = 22
+    static let padding = EdgeInsets(top: 18, leading: 32, bottom: 24, trailing: 32)
+    static let headerHeight: CGFloat = 78
+    static let headerGap: CGFloat = 16
 
     init(library: Library, ai: AIController) {
         self.library = library; self.ai = ai
@@ -127,9 +129,10 @@ final class PanelModel {
         selection = order[(i + direction + order.count) % order.count]
     }
 
-    /// 顶栏那排常用或最近应用
-    var quickApps: [AppRecord] {
-        let apps = Preferences.shared.showsRecent ? library.recent : library.frequent
+    /// 顶栏两排：常用和最近打开
+    var frequentApps: [AppRecord] { Array(library.frequent.prefix(quickCount)) }
+    var recentApps: [AppRecord] { Array(library.recent.prefix(quickCount)) }
+    private var quickCount: Int {
         var n = size.width >= 1300 ? 8 : size.width >= 1000 ? 4 : 1
         // 提示和更新按钮要占地方，图标让位，齿轮始终留着
         let updating = if case .available = Updater.shared.phase { true } else { false }
@@ -138,14 +141,14 @@ final class PanelModel {
             if updating { n = min(n, 2) }
         } else if updating { n = max(0, n - 2) }
         if case .failed = ai.phase { n = 0 }
-        return Array(apps.prefix(n))
+        return n
     }
     /// 顶栏有没有要占地方的提示
     var hasStatus: Bool { ai.phase != .idle || justHidden != nil || !Preferences.shared.onboarded || shortcutTaken }
 
     func openQuick(_ index: Int) {
-        guard !searching, quickApps.indices.contains(index) else { return }
-        open(quickApps[index])
+        guard !searching, frequentApps.indices.contains(index) else { return }
+        open(frequentApps[index])
     }
 
     func openSelection() {
@@ -164,7 +167,7 @@ final class PanelModel {
 
     func escape() { if searching { query = "" } else { dismiss() } }
     func organize() { if ai.configured { ai.start() } else { openSettings(.ai) } }
-    func reset() { query = ""; selection = nil; reviewing = false; justHidden = nil; commandHeld = false }
+    func reset() { query = ""; selection = nil; reviewing = false; justHidden = nil; commandHeld = false; hideCount += 1 }
 
     func revealInFinder(_ app: AppRecord) { hide(); NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: app.path)]) }
 

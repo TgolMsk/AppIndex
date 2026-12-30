@@ -60,7 +60,6 @@ final class Preferences {
     /// 第一次使用时的提示看过了没有
     var onboarded: Bool { didSet { store.set(onboarded, forKey: "onboarded") } }
     var largeIcons: Bool { didSet { store.set(largeIcons, forKey: "largeIcons") } }
-    var showsRecent: Bool { didSet { store.set(showsRecent, forKey: "showsRecent") } }
     var hotCorner: HotCorner { didSet { store.set(hotCorner.rawValue, forKey: "hotCorner"); onSummonChange?() } }
     var usesF4: Bool { didSet { store.set(usesF4, forKey: "usesF4"); onSummonChange?() } }
     @ObservationIgnored var onSummonChange: (() -> Void)?
@@ -79,7 +78,6 @@ final class Preferences {
         englishInput = store.object(forKey: "englishInput") as? Bool ?? true
         onboarded = store.bool(forKey: "onboarded")
         largeIcons = store.bool(forKey: "largeIcons")
-        showsRecent = store.bool(forKey: "showsRecent")
         hotCorner = store.string(forKey: "hotCorner").flatMap(HotCorner.init) ?? .off
         usesF4 = store.bool(forKey: "usesF4")
     }

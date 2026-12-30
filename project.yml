@@ -1,0 +1,43 @@
+name: AppIndex
+options:
+  bundleIdPrefix: com.sheng
+  deploymentTarget: { macOS: "26.0" }
+  developmentLanguage: zh-Hans
+packages:
+  Core: { path: Core }
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ENABLE_HARDENED_RUNTIME: YES
+    # 默认本机临时签名，谁都能编译；正式签名由 scripts/ 里的脚本传入
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "-"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+targets:
+  AppIndex:
+    type: application
+    platform: macOS
+    sources: [App/Sources, App/Resources]
+    dependencies: [{ package: Core }]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.sheng.AppIndex
+        PRODUCT_NAME: 索引
+        PRODUCT_MODULE_NAME: AppIndex
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: 索引
+        CFBundleName: 索引
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleDevelopmentRegion: zh-Hans
+        CFBundleLocalizations: [zh-Hans]
+        CFBundleIconFile: AppIcon
+        LSUIElement: true
+        LSApplicationCategoryType: public.app-category.utilities
+        NSHumanReadableCopyright: ""
+        NSAppTransportSecurity: { NSAllowsLocalNetworking: true }

@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import Core
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -12,6 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     lazy var ai = AIController(library: library)
     lazy var panel = PanelController(library: library, ai: ai)
     lazy var settings = SettingsController(library: library, ai: ai)
+    private let corner = CornerWatcher()
     private var statusItem: NSStatusItem?
     private var launched = false
 
@@ -24,14 +26,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #endif
         panel.prepare()
         HotKey.shared.action = { [weak self] in self?.panel.toggle() }
-        HotKey.shared.register(Preferences.shared.shortcut)
+        panel.model.shortcutTaken = !HotKey.shared.register(Preferences.shared.shortcut)
+        settings.startOrganize = { [weak self] in self?.panel.show(); self?.panel.startOrganize() }
+        if Preferences.shared.provider?.isCommandLine == true { Task { await ShellEnvironment.shared.load() } }
         updateStatusItem()
         Preferences.shared.onStatusItemChange = { [weak self] in self?.updateStatusItem() }
+        // 换了快捷键：提示消掉，菜单上的文字跟着换
+        NotificationCenter.default.addObserver(forName: .shortcutChanged, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.panel.model.shortcutTaken = false
+                self.statusItem?.menu?.items.first?.title = "打开索引（\(Preferences.shared.shortcut.display)）"
+            }
+        }
         launched = true
         #if DEBUG
         if let target = UserDefaults.standard.string(forKey: "updatetest") { runUpdateTest(expecting: target); return }
         #endif
         Updater.shared.start()
+        corner.action = { [weak self] in self?.panel.toggle() }
+        F4Key.shared.action = { [weak self] in self?.panel.toggle() }
+        Preferences.shared.onSummonChange = { [weak self] in self?.updateSummon() }
+        updateSummon()
         #if DEBUG
         if UserDefaults.standard.bool(forKey: "showtest") {
             Task {
@@ -40,13 +56,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     print("打开耗时 \(Int(panel.lastShow)) ms")
                     panel.hide(); try? await Task.sleep(for: .milliseconds(400))
                 }
-                print("快捷键注册：\(HotKey.shared.register(Preferences.shared.shortcut))")
-                @MainActor func state() -> String { "搜索词 \(panel.model.query)，结果 \(panel.model.order.count)，选中 \(panel.model.selection ?? "无")，可见 \(panel.isVisible)" }
-                panel.show(); try? await Task.sleep(for: .milliseconds(500))
-                for (name, chars, code) in [("↓", "\u{F701}", 125), ("→", "\u{F703}", 124), ("w", "w", 13), ("x", "x", 7), ("↓", "\u{F701}", 125), ("Esc", "\u{1B}", 53), ("Esc", "\u{1B}", 53), ("Esc", "\u{1B}", 53)] as [(String, String, UInt16)] {
-                    panel.press(chars, code); try? await Task.sleep(for: .milliseconds(200))
+                @MainActor func state() -> String {
+                    let name = panel.model.library.apps.first { $0.path == panel.model.selection }?.name ?? "无"
+                    return "搜索词「\(panel.model.query)」结果 \(panel.model.order.count)，选中 \(name)，可见 \(panel.isVisible)"
+                }
+                @MainActor func input() -> String {
+                    let source = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
+                    guard let p = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else { return "?" }
+                    return Unmanaged<CFString>.fromOpaque(p).takeUnretainedValue() as String
+                }
+                print("呼出前输入法 \(input())")
+                panel.show(); try? await Task.sleep(for: .milliseconds(700))
+                print("面板 \(Int(panel.frameSize.width))x\(Int(panel.frameSize.height))，面板里输入法 \(input())")
+                for (name, chars, code) in [("↓", "\u{F701}", 125), ("→", "\u{F703}", 124), ("c", "c", 8), ("↓", "\u{F701}", 125), ("↓", "\u{F701}", 125), ("→", "\u{F703}", 124), ("Tab", "\t", 48), ("Esc", "\u{1B}", 53), ("w", "w", 13), ("x", "x", 7), ("←", "\u{F702}", 123), ("z", "z", 6)] as [(String, String, UInt16)] {
+                    panel.press(chars, code); try? await Task.sleep(for: .milliseconds(150))
                     print("按 \(name)：\(state())")
                 }
+                panel.press("w", 13, command: true); try? await Task.sleep(for: .milliseconds(300))
+                print("按 ⌘W：可见 \(panel.isVisible)；收起后输入法 \(input())")
+                panel.show(); try? await Task.sleep(for: .milliseconds(400))
+                panel.press("q", 12, command: true); try? await Task.sleep(for: .milliseconds(300))
+                print("按 ⌘Q：可见 \(panel.isVisible)，进程还在")
+                panel.show(); try? await Task.sleep(for: .milliseconds(400))
+                panel.press("1", 18, command: true); try? await Task.sleep(for: .milliseconds(300))
+                print("按 ⌘1 之后可见 \(panel.isVisible)")
                 exit(0)
             }
             return
@@ -79,7 +112,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
-    func applicationWillTerminate(_ notification: Notification) { library.saveNow() }
+    func applicationWillTerminate(_ notification: Notification) {
+        settings.commitEditing()
+        ChildProcesses.shared.terminateAll()
+        library.saveNow()
+    }
+
+    private func updateSummon() {
+        corner.start(Preferences.shared.hotCorner)
+        F4Key.shared.set(Preferences.shared.usesF4)
+    }
 
     private func updateStatusItem() {
         guard Preferences.shared.showsStatusItem else {
@@ -91,7 +133,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = NSImage(systemSymbolName: "text.columns", accessibilityDescription: "索引") ?? NSImage(systemSymbolName: "list.bullet", accessibilityDescription: "索引")
         let menu = NSMenu()
-        menu.addItem(withTitle: "打开索引", action: #selector(showPanel), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "打开索引（\(Preferences.shared.shortcut.display)）", action: #selector(showPanel), keyEquivalent: "").target = self
         menu.addItem(withTitle: "AI 整理分类…", action: #selector(organize), keyEquivalent: "").target = self
         menu.addItem(withTitle: "设置…", action: #selector(openSettings), keyEquivalent: "").target = self
         menu.addItem(withTitle: "检查更新…", action: #selector(checkUpdate), keyEquivalent: "").target = self

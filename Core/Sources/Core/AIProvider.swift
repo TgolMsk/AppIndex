@@ -42,13 +42,21 @@ public enum AIProvider: String, Codable, Sendable, CaseIterable, Identifiable {
     public var keyRequired: Bool { needsKey && self != .custom }
     var command: String? { self == .codexCLI ? "codex" : self == .claudeCLI ? "claude" : nil }
 
-    /// 本机命令行工具的位置。图形应用拿不到终端里的 PATH，所以逐个目录找
-    public var commandURL: URL? {
+    /// 本机命令行工具的位置：先用手填的路径，再找常见目录和登录终端的 PATH
+    public func commandURL(custom: String = "") -> URL? {
         guard let command else { return nil }
-        let home = NSHomeDirectory()
-        return ["\(home)/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "\(home)/.npm-global/bin", "\(home)/.bun/bin"]
+        let custom = (custom.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
+        if !custom.isEmpty { return FileManager.default.isExecutableFile(atPath: custom) ? URL(fileURLWithPath: custom) : nil }
+        return (Self.commonFolders() + ShellEnvironment.shared.path)
             .map { URL(fileURLWithPath: $0).appending(path: command) }
             .first { FileManager.default.isExecutableFile(atPath: $0.path) }
+    }
+
+    static func commonFolders(home: String = NSHomeDirectory()) -> [String] {
+        let nvm = (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/.nvm/versions/node")) ?? []
+        return ["\(home)/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "\(home)/.npm-global/bin", "\(home)/.bun/bin",
+                "\(home)/.claude/local", "\(home)/.volta/bin", "\(home)/Library/pnpm", "\(home)/.local/share/mise/shims", "\(home)/.asdf/shims"]
+            + nvm.sorted { $0.compare($1, options: .numeric) == .orderedDescending }.map { "\(home)/.nvm/versions/node/\($0)/bin" }
     }
 }
 
@@ -57,13 +65,21 @@ public struct AIEndpoint: Sendable, Equatable {
     public var baseURL: String
     public var model: String
     public var key: String
-    public init(provider: AIProvider, baseURL: String, model: String, key: String) {
-        self.provider = provider; self.baseURL = baseURL; self.model = model; self.key = key
+    public var commandPath: String
+    public init(provider: AIProvider, baseURL: String, model: String, key: String, commandPath: String = "") {
+        self.provider = provider; self.baseURL = baseURL; self.model = model; self.key = key; self.commandPath = commandPath
+    }
+
+    /// 钥匙串里的账户名。密钥和主机绑在一起，换了接口地址不会把旧密钥发过去
+    public static func keyAccount(_ provider: AIProvider, _ baseURL: String) -> String {
+        let url = URL(string: baseURL.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard let scheme = url?.scheme?.lowercased(), let host = url?.host?.lowercased() else { return "\(provider.rawValue)@" }
+        return "\(provider.rawValue)@\(scheme)://\(host)" + (url?.port.map { ":\($0)" } ?? "")
     }
 
     /// 还差什么没填；填好了返回 nil
     public var missing: String? {
-        if provider.isCommandLine { return provider.commandURL == nil ? "本机没有找到 \(provider.command!) 命令" : nil }
+        if provider.isCommandLine { return provider.commandURL(custom: commandPath) == nil ? "本机没有找到 \(provider.command!) 命令" : nil }
         guard let url = URL(string: baseURL), let scheme = url.scheme, url.host != nil, ["http", "https"].contains(scheme) else { return "接口地址没有填对" }
         // 密钥不走明文；本机地址除外
         if scheme == "http", !key.isEmpty, !["localhost", "127.0.0.1", "::1"].contains(url.host!) { return "带密钥的接口地址必须用 https" }
@@ -87,7 +103,7 @@ public struct AIClient: Sendable {
         let c = URLSessionConfiguration.ephemeral
         c.timeoutIntervalForRequest = 240
         c.timeoutIntervalForResource = 300
-        return URLSession(configuration: c)
+        return URLSession(configuration: c, delegate: SameOriginRedirects(), delegateQueue: nil)
     }()
 
     private var base: String {
@@ -100,6 +116,7 @@ public struct AIClient: Sendable {
 
     /// 发一次请求，返回模型写的文字（应当是 JSON）
     public func complete(system: String, user: String, schema: [String: any Sendable]) async throws -> String {
+        if endpoint.provider.isCommandLine { await ShellEnvironment.shared.load() }
         if let missing = endpoint.missing { throw AIError(missing) }
         switch endpoint.provider {
         case .codexCLI, .claudeCLI: return try await runCommand(system: system, user: user, schema: schema)
@@ -231,6 +248,10 @@ public struct AIClient: Sendable {
             }
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if (300..<400).contains(status) {
+            let target = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Location") ?? "别的地址"
+            throw AIError("接口地址跳转到了 \(target.prefix(120))。为了不把密钥发给别处，没有跟过去；确认无误后把接口地址改成它")
+        }
         let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         guard (200..<300).contains(status) else {
             let error = json?["error"]
@@ -254,11 +275,12 @@ public struct AIClient: Sendable {
     }
 
     private func runCommand(system: String, user: String, schema: [String: any Sendable]) async throws -> String {
-        let command = endpoint.provider.commandURL!
+        let command = endpoint.provider.commandURL(custom: endpoint.commandPath)!
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appending(path: "AppIndex-\(UUID().uuidString)")
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: dir) }
+        ChildProcesses.shared.add(folder: dir)
+        defer { try? fm.removeItem(at: dir); ChildProcesses.shared.remove(folder: dir) }
         let schemaData = try JSONSerialization.data(withJSONObject: schema)
         let schemaFile = dir.appending(path: "schema.json"), outputFile = dir.appending(path: "reply.txt")
         try schemaData.write(to: schemaFile)
@@ -269,9 +291,7 @@ public struct AIClient: Sendable {
         process.executableURL = command
         process.currentDirectoryURL = dir
         process.arguments = commandArguments(system: system, schemaFile: schemaFile.path, schemaText: String(decoding: schemaData, as: UTF8.self), outputFile: outputFile.path)
-        var env = ProcessInfo.processInfo.environment
-        env["PATH"] = [command.deletingLastPathComponent().path, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"].joined(separator: ":")
-        process.environment = env
+        process.environment = ShellEnvironment.shared.childEnvironment(commandFolder: command.deletingLastPathComponent().path, claude: !isCodex)
         // 输出写进文件，避免管道写满后卡住
         let stdout = dir.appending(path: "stdout.txt"), stderr = dir.appending(path: "stderr.txt")
         fm.createFile(atPath: stdout.path, contents: nil); fm.createFile(atPath: stderr.path, contents: nil)
@@ -280,6 +300,8 @@ public struct AIClient: Sendable {
         process.standardError = try FileHandle(forWritingTo: stderr)
 
         let box = ProcessBox(process)
+        ChildProcesses.shared.add(box)
+        defer { ChildProcesses.shared.remove(box) }
         let status = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (c: CheckedContinuation<Int32, any Error>) in
                 process.terminationHandler = { c.resume(returning: $0.terminationStatus) }
@@ -314,8 +336,37 @@ public struct AIClient: Sendable {
 }
 
 /// 取消时从别的线程结束子进程
-private final class ProcessBox: @unchecked Sendable {
+final class ProcessBox: @unchecked Sendable {
     private let process: Process
     init(_ process: Process) { self.process = process }
     func stop() { if process.isRunning { process.terminate() } }
+}
+
+/// 正在运行的子进程和它们的临时目录；应用退出时一起清掉
+public final class ChildProcesses: @unchecked Sendable {
+    public static let shared = ChildProcesses()
+    private let lock = NSLock()
+    private var boxes: [ObjectIdentifier: ProcessBox] = [:]
+    private var folders: Set<URL> = []
+
+    func add(_ b: ProcessBox) { lock.withLock { boxes[ObjectIdentifier(b)] = b } }
+    func remove(_ b: ProcessBox) { lock.withLock { boxes[ObjectIdentifier(b)] = nil } }
+    func add(folder: URL) { lock.withLock { _ = folders.insert(folder) } }
+    func remove(folder: URL) { lock.withLock { _ = folders.remove(folder) } }
+
+    public func terminateAll() {
+        let (running, temporary) = lock.withLock { (Array(boxes.values), folders) }
+        running.forEach { $0.stop() }
+        temporary.forEach { try? FileManager.default.removeItem(at: $0) }
+    }
+}
+
+/// 不跟随换主机的跳转：x-api-key 和请求体不能被带到别处
+private final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        let a = task.originalRequest?.url, b = request.url
+        let same = a?.scheme == b?.scheme && a?.host == b?.host && a?.port == b?.port
+        completionHandler(same ? request : nil)
+    }
 }

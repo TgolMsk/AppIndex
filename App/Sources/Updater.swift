@@ -14,7 +14,12 @@ final class Updater {
     @ObservationIgnored private let store = UserDefaults.standard
     @ObservationIgnored private var timer: Timer?
 
-    private init() { automatic = UserDefaults.standard.object(forKey: "update.automatic") as? Bool ?? true }
+    private init() {
+        automatic = UserDefaults.standard.object(forKey: "update.automatic") as? Bool ?? true
+        // 上次查到还没装的新版，重启后接着提示
+        if let data = store.data(forKey: "update.available"), let r = try? JSONDecoder().decode(Release.self, from: data),
+           Release.isNewer(r.version, than: version) { phase = .available(r) }
+    }
 
     /// 启动后和之后每小时看一次，距上次检查满一天才真的联网
     func start() {
@@ -35,7 +40,13 @@ final class Updater {
         do {
             let release = try await Release.latest()
             store.set(Date.now, forKey: "update.lastCheck")
-            if let release, Release.isNewer(release.version, than: version) { phase = .available(release) } else { phase = quiet ? .idle : .latest }
+            if let release, Release.isNewer(release.version, than: version) {
+                store.set(try? JSONEncoder().encode(release), forKey: "update.available")
+                phase = .available(release)
+            } else {
+                store.removeObject(forKey: "update.available")
+                phase = quiet ? .idle : .latest
+            }
         } catch {
             // 自动检查失败不打扰，下个小时再试
             phase = quiet ? (previous == .checking ? .idle : previous) : .failed(error.localizedDescription)

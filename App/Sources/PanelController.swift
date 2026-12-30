@@ -8,74 +8,217 @@ import SwiftUI
 final class PanelModel {
     let library: Library
     let ai: AIController
-    var query = "" { didSet { if query != oldValue { updateResults() } } }
+    var query = "" { didSet { if query != oldValue { navigating = false; updateResults() } } }
     private(set) var results: [String: Set<Int>] = [:]
     private(set) var order: [String] = []
+    private(set) var hiddenMatch: AppRecord?
     var selection: String?
+    /// 是否正在看整理结果
+    var reviewing = false
+    /// 按住 ⌘ 时在常用图标上显示数字
+    var commandHeld = false
+    /// 刚隐藏的应用，可以撤销
+    private(set) var justHidden: AppRecord?
+    /// 快捷键被别的程序占用了
+    var shortcutTaken = false
     var size = CGSize(width: 1400, height: 860)
+    /// 搜索时按过上下键之后，左右键换栏；之前左右键移动输入光标
+    @ObservationIgnored private var navigating = false
+    /// 只有真正的面板才记排版位置，离屏截图不记
+    @ObservationIgnored var remembersLayout = false
     @ObservationIgnored var hide: () -> Void = {}
     @ObservationIgnored var openSettings: (SettingsTab?) -> Void = { _ in }
 
+    static let baseSize = CGSize(width: 1400, height: 860)
     static let padding = EdgeInsets(top: 26, leading: 32, bottom: 24, trailing: 32)
     static let headerHeight: CGFloat = 64
     static let headerGap: CGFloat = 22
 
-    init(library: Library, ai: AIController) { self.library = library; self.ai = ai }
+    init(library: Library, ai: AIController) {
+        self.library = library; self.ai = ai
+        library.didRebuild = { [weak self] in self?.refreshResults() }
+    }
 
     var searching: Bool { !query.isEmpty }
-    var gridSize: CGSize {
-        CGSize(width: size.width - Self.padding.leading - Self.padding.trailing,
-               height: size.height - Self.padding.top - Self.padding.bottom - Self.headerHeight - Self.headerGap)
+    static func gridSize(_ size: CGSize) -> CGSize {
+        CGSize(width: size.width - padding.leading - padding.trailing, height: size.height - padding.top - padding.bottom - headerHeight - headerGap)
+    }
+    var gridSize: CGSize { Self.gridSize(size) }
+
+    private var layoutKey: String { "layout.\(Int(size.width))x\(Int(size.height))\(Preferences.shared.largeIcons ? ".large" : "")" }
+
+    func layout(for size: CGSize, previous: IndexLayout.Plan?) -> IndexLayout {
+        let grid = Self.gridSize(size)
+        return IndexLayout.make(sections: library.sections.map { ($0.id, $0.apps.count) }, width: grid.width, height: grid.height,
+                                large: Preferences.shared.largeIcons, previous: previous)
     }
     var layout: IndexLayout {
-        IndexLayout.make(sections: library.sections.map { ($0.id, $0.apps.count) }, width: gridSize.width, height: gridSize.height)
+        let saved = remembersLayout ? UserDefaults.standard.data(forKey: layoutKey).flatMap { try? JSONDecoder().decode(IndexLayout.Plan.self, from: $0) } : nil
+        return layout(for: size, previous: saved)
+    }
+    /// 显示面板时记下现在的分栏，下次照着摆
+    func rememberLayout() {
+        guard remembersLayout, !library.sections.isEmpty, library.firstRunProgress == nil else { return }
+        let data = try? JSONEncoder().encode(layout.plan)
+        if data != UserDefaults.standard.data(forKey: layoutKey) { UserDefaults.standard.set(data, forKey: layoutKey) }
     }
 
     private func updateResults() {
-        guard searching else { results = [:]; order = []; selection = nil; return }
+        guard searching else { results = [:]; order = []; selection = nil; hiddenMatch = nil; return }
         let hits = library.search(query)
         results = Dictionary(hits.map { ($0.app.path, $0.matched) }, uniquingKeysWith: { a, _ in a })
         order = hits.map(\.app.path)
         selection = order.first
+        hiddenMatch = hits.isEmpty ? library.searchHidden(query).first : nil
+    }
+
+    /// 清单或归属变了：结果里不能留着已经隐藏或删掉的应用
+    private func refreshResults() {
+        // 面板开着时归属变了也要记下，否则下一次排版又从头来
+        rememberLayout()
+        let previous = selection
+        if searching {
+            updateResults()
+            if let previous, order.contains(previous) { selection = previous }
+        } else if let previous, !library.visibleApps.contains(where: { $0.path == previous }) {
+            selection = nil
+        }
     }
 
     /// 每一栏从上到下的应用
     private var grid: [[String]] {
         let byID = Dictionary(uniqueKeysWithValues: library.sections.map { ($0.id, $0.apps) })
-        return layout.columns.map { $0.flatMap { b in byID[b.categoryID].map { $0[b.range].map(\.path) } ?? [] } }
+        return layout.columns.map { $0.flatMap { b in byID[b.categoryID].map { $0[b.range].map(\.path) } ?? [] } }.filter { !$0.isEmpty }
     }
 
-    func step(dx: Int, dy: Int) {
+    /// 方向键。返回 false 表示不处理，交给输入框移动光标
+    @discardableResult func step(dx: Int, dy: Int) -> Bool {
+        if searching, dx != 0, !navigating { return false }
+        var grid = grid
         if searching {
-            guard !order.isEmpty else { return }
-            let i = selection.flatMap(order.firstIndex) ?? 0
-            selection = order[(i + dx + dy + order.count) % order.count]
-            return
+            // 按屏幕上的位置走命中项，不按分数跳来跳去
+            grid = grid.map { $0.filter { results[$0] != nil } }.filter { !$0.isEmpty }
+            if dy != 0 { navigating = true }
         }
-        let grid = grid
-        guard !grid.isEmpty else { return }
+        guard !grid.isEmpty else { return true }
         guard let current = selection, let c = grid.firstIndex(where: { $0.contains(current) }), let r = grid[c].firstIndex(of: current) else {
             selection = grid.first?.first
-            return
+            return true
         }
-        let column = (c + dx + grid.count) % grid.count
-        selection = grid[column][dx != 0 ? min(r, grid[column].count - 1) : (r + dy + grid[column].count) % grid[column].count]
+        if dx != 0 {
+            let column = grid[(c + dx + grid.count) % grid.count]
+            selection = column[min(r, column.count - 1)]
+        } else if searching {
+            let flat = grid.flatMap(\.self)
+            let i = flat.firstIndex(of: current) ?? 0
+            selection = flat[(i + dy + flat.count) % flat.count]
+        } else {
+            selection = grid[c][(r + dy + grid[c].count) % grid[c].count]
+        }
+        return true
+    }
+
+    /// Tab：搜索时按匹配程度换下一个，浏览时换栏
+    func tab(_ direction: Int) {
+        guard searching else { step(dx: direction, dy: 0); return }
+        guard !order.isEmpty else { return }
+        let i = selection.flatMap(order.firstIndex) ?? 0
+        selection = order[(i + direction + order.count) % order.count]
+    }
+
+    /// 顶栏那排常用或最近应用
+    var quickApps: [AppRecord] {
+        let apps = Preferences.shared.showsRecent ? library.recent : library.frequent
+        var n = size.width >= 1300 ? 8 : size.width >= 1000 ? 4 : 1
+        // 提示和更新按钮要占地方，图标让位，齿轮始终留着
+        let updating = if case .available = Updater.shared.phase { true } else { false }
+        if hasStatus {
+            n = min(n, size.width >= 1300 ? 4 : 0)
+            if updating { n = min(n, 2) }
+        } else if updating { n = max(0, n - 2) }
+        if case .failed = ai.phase { n = 0 }
+        return Array(apps.prefix(n))
+    }
+    /// 顶栏有没有要占地方的提示
+    var hasStatus: Bool { ai.phase != .idle || justHidden != nil || !Preferences.shared.onboarded || shortcutTaken }
+
+    func openQuick(_ index: Int) {
+        guard !searching, quickApps.indices.contains(index) else { return }
+        open(quickApps[index])
     }
 
     func openSelection() {
-        guard let selection, let app = library.apps.first(where: { $0.path == selection }) else { return }
+        guard let selection, let app = library.visibleApps.first(where: { $0.path == selection }) else { return }
         open(app)
     }
-    func open(_ app: AppRecord) { hide(); library.open(app) }
+    func open(_ app: AppRecord) {
+        let word = query
+        hide()
+        if !word.isEmpty { library.remember(word, app) }
+        library.open(app)
+    }
+
+    func setHidden(_ app: AppRecord) { justHidden = app; library.setHidden(app, true) }
+    func unhide(_ app: AppRecord) { justHidden = nil; library.setHidden(app, false) }
 
     func escape() { if searching { query = "" } else { hide() } }
     func organize() { if ai.configured { ai.start() } else { openSettings(.ai) } }
-    func reset() { query = ""; selection = nil }
+    func reset() { query = ""; selection = nil; reviewing = false; justHidden = nil; commandHeld = false }
+
+    func revealInFinder(_ app: AppRecord) { hide(); NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: app.path)]) }
+
+    func moveToTrash(_ app: AppRecord) {
+        hide()
+        let running = NSWorkspace.shared.runningApplications.compactMap { $0.bundleURL?.resolvingSymlinksInPath().path }
+        if let reason = AppRemoval.obstacle(path: app.path, ownPath: Bundle.main.bundlePath, running: running) {
+            if Self.ask("删不了「\(app.name)」", reason, confirm: "在访达中显示", cancel: "好") { revealInFinder(app) }
+            return
+        }
+        if AppRemoval.needsFinder(path: app.path) {
+            if Self.ask("「\(app.name)」要在访达里删除", "它归系统管理员所有，索引没有权限移动它。访达会让你输入密码。", confirm: "在访达中显示", cancel: "取消") { revealInFinder(app) }
+            return
+        }
+        guard Self.ask("把「\(app.name)」移到废纸篓？", "\((app.path as NSString).abbreviatingWithTildeInPath)\n\n只移除应用本身，它的数据会保留。可以从废纸篓放回原处。", confirm: "移到废纸篓", cancel: "取消", destructive: true) else { return }
+        Task {
+            guard let problem = await library.trash(app) else { return }
+            if Self.ask("没有移走「\(app.name)」", "\(problem)\n\n如果是权限问题：在「系统设置 → 隐私与安全性 → App 管理」里允许索引，或者在访达里删除。",
+                        confirm: "打开系统设置", cancel: "好") {
+                NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles")!)
+            }
+        }
+    }
+
+    private static func ask(_ title: String, _ detail: String, confirm: String, cancel: String, destructive: Bool = false) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = detail
+        let button = alert.addButton(withTitle: confirm)
+        alert.addButton(withTitle: cancel)
+        if destructive {
+            // 删除不能靠随手一个回车
+            button.hasDestructiveAction = true
+            button.keyEquivalent = ""
+        }
+        NSApp.activate()
+        return alert.runModal() == .alertFirstButtonReturn
+    }
 }
 
 final class IndexPanel: NSPanel {
+    var close_: () -> Void = {}
+    var quick: (Int) -> Void = { _ in }
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.type == .keyDown, event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command,
+           let key = event.charactersIgnoringModifiers?.lowercased() {
+            // 面板浮在别的应用上面，顺手按 ⌘W、⌘Q 只应该收起它，不能把索引退掉
+            if key == "w" || key == "q" { close_(); return true }
+            if let n = Int(key), (1...8).contains(n) { quick(n - 1); return true }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 }
 
 final class PanelController: NSObject, NSWindowDelegate {
@@ -100,6 +243,13 @@ final class PanelController: NSObject, NSWindowDelegate {
         panel.animationBehavior = .none
         panel.title = "索引"
         panel.delegate = self
+        model.remembersLayout = true
+        panel.close_ = { [weak self] in self?.hide() }
+        panel.quick = { [weak self] n in self?.model.openQuick(n) }
+        NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            MainActor.assumeIsolated { self?.model.commandHeld = event.window === self?.panel && event.modifierFlags.contains(.command) }
+            return event
+        }
         model.hide = { [weak self] in self?.hide() }
         model.openSettings = { [weak self] in self?.openSettings($0) }
         let host = NSHostingView(rootView: IndexView(model: model))
@@ -116,7 +266,14 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     private func fit(to screen: NSScreen?) {
         guard let area = screen?.visibleFrame else { return }
-        let size = CGSize(width: min(1400, area.width - 40), height: min(860, area.height - 40))
+        var size = CGSize(width: min(PanelModel.baseSize.width, area.width - 40), height: min(PanelModel.baseSize.height, area.height - 40))
+        // 标准尺寸放不下要滚动时，屏幕有空就把面板放大
+        if !model.library.sections.isEmpty, model.layout(for: size, previous: nil).scrolls {
+            for bigger in [CGSize(width: size.width, height: min(940, area.height - 40)), CGSize(width: max(size.width, min(1760, area.width - 80)), height: area.height - 40)] {
+                size = bigger
+                if !model.layout(for: bigger, previous: nil).scrolls { break }
+            }
+        }
         let frame = NSRect(x: (area.midX - size.width / 2).rounded(), y: (area.midY - size.height / 2).rounded(), width: size.width, height: size.height)
         if model.size != size { model.size = size }
         if panel.frame != frame { panel.setFrame(frame, display: false) }
@@ -128,6 +285,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         let begin = ContinuousClock.now
         let mouse = NSEvent.mouseLocation
         fit(to: NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main)
+        model.library.checkEnvironment()
         CATransaction.begin()
         CATransaction.setDisableActions(true) // 不要系统附带的淡入，否则要多等 0.3 秒
         CATransaction.setCompletionBlock { [log, weak self] in
@@ -138,6 +296,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         panel.makeKeyAndOrderFront(nil)
         panel.displayIfNeeded()
         CATransaction.commit()
+        model.rememberLayout()
     }
 
     func hide() {
@@ -149,7 +308,14 @@ final class PanelController: NSObject, NSWindowDelegate {
     #if DEBUG
     var isVisible: Bool { panel.isVisible }
     /// 直接把按键交给面板，不经过全局事件
-    func press(_ characters: String, _ code: UInt16) {
+    var frameSize: CGSize { panel.frame.size }
+    func press(_ characters: String, _ code: UInt16, command: Bool = false) {
+        if command {
+            let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                                     context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)!
+            _ = panel.performKeyEquivalent(with: e)
+            return
+        }
         for type in [NSEvent.EventType.keyDown, .keyUp] {
             let e = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
                                      context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)!

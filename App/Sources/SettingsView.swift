@@ -4,14 +4,22 @@ import SwiftUI
 
 enum SettingsTab: Hashable { case general, categories, ai }
 
+extension Notification.Name { static let commitEdits = Notification.Name("AppIndex.commitEdits") }
+
 @Observable final class SettingsModel { var tab: SettingsTab = .general }
 
-final class SettingsController {
+final class SettingsController: NSObject, NSWindowDelegate {
     let library: Library, ai: AIController, model = SettingsModel()
+    var startOrganize: () -> Void = {}
     private var window: NSWindow?
     init(library: Library, ai: AIController) { self.library = library; self.ai = ai }
 
-    var view: some View { SettingsView(model: model, library: library) }
+    /// 分类改名在回车或输入框失焦时才保存，关窗口、切走和退出都不会让它失焦，所以直接通知它
+    func commitEditing() { NotificationCenter.default.post(name: .commitEdits, object: nil) }
+    func windowDidResignKey(_ notification: Notification) { commitEditing() }
+    func windowWillClose(_ notification: Notification) { commitEditing() }
+
+    var view: some View { SettingsView(model: model, library: library, ai: ai) { [weak self] in self?.window?.close(); self?.startOrganize() } }
 
     func show(_ tab: SettingsTab?) {
         if let tab { model.tab = tab }
@@ -20,6 +28,7 @@ final class SettingsController {
             w.title = "索引设置"
             w.styleMask = [.titled, .closable, .miniaturizable]
             w.isReleasedWhenClosed = false
+            w.delegate = self
             w.center()
             window = w
         }
@@ -31,11 +40,13 @@ final class SettingsController {
 struct SettingsView: View {
     @Bindable var model: SettingsModel
     let library: Library
+    let ai: AIController
+    let organize: () -> Void
     var body: some View {
         TabView(selection: $model.tab) {
             Tab("通用", systemImage: "gearshape", value: SettingsTab.general) { GeneralSettings() }
             Tab("分类", systemImage: "list.bullet", value: SettingsTab.categories) { CategorySettings(library: library) }
-            Tab("AI 整理", systemImage: "wand.and.stars", value: SettingsTab.ai) { AISettings() }
+            Tab("AI 整理", systemImage: "wand.and.stars", value: SettingsTab.ai) { AISettings(ai: ai, organize: organize) }
         }.frame(width: 580, height: 600)
     }
 }
@@ -50,7 +61,10 @@ private struct GeneralSettings: View {
                 LabeledContent("打开索引的快捷键") { ShortcutRecorder(problem: $problem) }
                 if let problem { Text(problem).foregroundStyle(.red) }
             }
+            SummonSection()
             Section {
+                Toggle("搜索时切到英文输入", isOn: $prefs.englishInput)
+                Picker("图标大小", selection: $prefs.largeIcons) { Text("标准").tag(false); Text("大").tag(true) }.pickerStyle(.segmented)
                 Toggle("登录时自动启动", isOn: $atLogin).onChange(of: atLogin) { _, on in
                     guard on != prefs.launchesAtLogin else { return }
                     do { try prefs.setLaunchesAtLogin(on) } catch { problem = "没有设置成功：\(error.localizedDescription)" }
@@ -60,6 +74,30 @@ private struct GeneralSettings: View {
             } footer: { Text("关掉菜单栏图标后，用快捷键或从程序坞打开索引，再点右上角的齿轮进入设置。").foregroundStyle(.secondary) }
             UpdateSection()
         }.formStyle(.grouped)
+    }
+}
+
+private struct SummonSection: View {
+    @Bindable private var prefs = Preferences.shared
+    var body: some View {
+        Section("其他呼出方式") {
+            Picker("鼠标推到屏幕角", selection: $prefs.hotCorner) { ForEach(HotCorner.allCases) { Text($0.title).tag($0) } }
+            Toggle("按 F4（启动台 / 聚焦）键", isOn: $prefs.usesF4)
+                .onChange(of: prefs.usesF4) { _, on in if on, !F4Key.trusted { F4Key.askPermission() } }
+            if prefs.usesF4 {
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    if F4Key.shared.active {
+                        Text("已接管。关掉这一项，F4 恢复原来的功能。").foregroundStyle(.secondary)
+                    } else {
+                        HStack {
+                            Text("还需要在「系统设置 → 隐私与安全性 → 辅助功能」里允许索引。").foregroundStyle(.red)
+                            Spacer()
+                            Button("打开系统设置") { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!) }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -86,21 +124,29 @@ private struct UpdateSection: View {
     }
 }
 
+extension Notification.Name { static let shortcutChanged = Notification.Name("AppIndex.shortcutChanged") }
+
 private struct ShortcutRecorder: View {
+    private func recorded() { NotificationCenter.default.post(name: .shortcutChanged, object: nil) }
     @Binding var problem: String?
     @State private var recording = false
     @State private var monitor: Any?
     var body: some View {
         Button(recording ? "请按下新的快捷键…" : Preferences.shared.shortcut.display) { recording ? stop() : start() }
             .frame(minWidth: 120).onDisappear { if recording { stop() } }
+            // 关窗口或切走时也要停，否则全局快捷键一直是注销状态
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in if recording { stop() } }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in if recording { stop() } }
     }
     private func start() {
         recording = true; problem = nil
         HotKey.shared.unregister()
+        let window = NSApp.keyWindow
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard event.window === window else { return event }
             if event.keyCode == 53 { stop(); return nil }
             guard let s = Shortcut(event: event) else { problem = "快捷键要带上 ⌘、⌥ 或 ⌃"; return nil }
-            if HotKey.shared.register(s) { Preferences.shared.shortcut = s; problem = nil } else { problem = "\(s.display) 已经被别的程序占用" }
+            if HotKey.shared.register(s) { Preferences.shared.shortcut = s; problem = nil; recorded() } else { problem = "\(s.display) 已经被别的程序占用" }
             stop()
             return nil
         }
@@ -115,11 +161,16 @@ private struct CategorySettings: View {
     let library: Library
     @State private var newName = ""
     @State private var confirmReset = false
+    @State private var doomed: AppCategory?
     var body: some View {
         Form {
             Section("分类（拖动可以换顺序）") {
                 List {
-                    ForEach(library.state.categories) { c in CategoryRow(library: library, category: c) }
+                    ForEach(library.state.categories) { c in
+                        CategoryRow(library: library, category: c) {
+                            if library.assignedCount(c.id) == 0 { library.deleteCategory(c.id) } else { doomed = c }
+                        }
+                    }
                         .onMove { library.moveCategories($0, $1) }
                 }.frame(height: 280)
                 HStack {
@@ -129,7 +180,7 @@ private struct CategorySettings: View {
             }
             Section {
                 HStack {
-                    Button("撤销上次 AI 整理") { library.undoOrganize() }.disabled(library.beforeOrganize == nil)
+                    Button("撤销上次 AI 整理") { library.undoOrganize() }.disabled(library.undoRecord == nil)
                     Spacer()
                     Button("恢复默认分类…", role: .destructive) { confirmReset = true }
                 }
@@ -142,6 +193,10 @@ private struct CategorySettings: View {
                 }
             }
         }.formStyle(.grouped)
+        .confirmationDialog("删除分类「\(doomed?.name ?? "")」？", isPresented: Binding { doomed != nil } set: { if !$0 { doomed = nil } }) {
+            Button("删除", role: .destructive) { if let c = doomed { library.deleteCategory(c.id) }; doomed = nil }
+            Button("取消", role: .cancel) { doomed = nil }
+        } message: { Text("放进这个分类的 \(doomed.map { library.assignedCount($0.id) } ?? 0) 个应用会回到默认分类，不能撤销。") }
         .confirmationDialog("恢复默认分类？", isPresented: $confirmReset) {
             Button("恢复", role: .destructive) { library.resetCategories() }
             Button("取消", role: .cancel) {}
@@ -153,16 +208,17 @@ private struct CategorySettings: View {
 }
 
 private struct CategoryRow: View {
-    let library: Library, category: AppCategory
+    let library: Library, category: AppCategory, delete: () -> Void
     @State private var name = ""
     @FocusState private var focused: Bool
     var body: some View {
         HStack {
             TextField("名称", text: $name).labelsHidden().textFieldStyle(.plain).focused($focused).onSubmit(commit)
             Text("\(library.sections.first { $0.id == category.id }?.apps.count ?? 0)").foregroundStyle(.secondary).monospacedDigit()
-            Button { library.deleteCategory(category.id) } label: { Image(systemName: "trash") }.buttonStyle(.borderless).accessibilityLabel("删除\(category.name)")
+            Button(action: delete) { Image(systemName: "trash") }.buttonStyle(.borderless).accessibilityLabel("删除\(category.name)")
         }
         .onAppear { name = category.name }
+        .onReceive(NotificationCenter.default.publisher(for: .commitEdits)) { _ in commit() }
         .onChange(of: category.name) { _, n in name = n }
         .onChange(of: focused) { _, f in if !f { commit() } }
     }
@@ -174,11 +230,14 @@ private struct CategoryRow: View {
 }
 
 private struct AISettings: View {
+    let ai: AIController
+    let organize: () -> Void
     @Bindable private var prefs = Preferences.shared
     @State private var key = ""
     @State private var models: [String] = []
     @State private var status: (text: String, ok: Bool)?
     @State private var busy = false
+    @State private var shellReady = false
 
     var body: some View {
         Form {
@@ -199,6 +258,17 @@ private struct AISettings: View {
                 Toggle("手动调整过的应用保持不动", isOn: $prefs.organize.keepManual)
                 TextField("补充要求", text: $prefs.organize.note, prompt: Text("例如：把远程控制软件单独放一类"), axis: .vertical).lineLimit(2...4)
             }
+            if let p = prefs.provider {
+                Section {
+                    HStack {
+                        Spacer()
+                        // 读 key 是为了填完密钥后按钮马上可用
+                        let running = if case .running = ai.phase { true } else { false }
+                        Button(running ? "正在整理…" : "开始整理", action: organize).buttonStyle(.borderedProminent)
+                            .disabled(running || AIEndpoint(provider: p, baseURL: prefs.baseURL(p), model: prefs.model(p), key: key, commandPath: prefs.commandPaths[p.rawValue] ?? "").missing != nil)
+                    }
+                }
+            }
             Section {} footer: {
                 Text("整理时只发送应用名称、标识和系统分类，不发送文件路径和使用记录。API 密钥存在系统钥匙串里。").foregroundStyle(.secondary)
             }
@@ -206,11 +276,18 @@ private struct AISettings: View {
         .formStyle(.grouped)
         .onAppear(perform: load)
         .onChange(of: prefs.provider) { load() }
+        // 换了接口地址就换成那个地址的密钥
+        .onChange(of: prefs.baseURLs) { key = prefs.provider.map { $0.needsKey ? AIController.key($0) : "" } ?? "" }
+        .task { await ShellEnvironment.shared.load(); shellReady = true }
     }
 
     @ViewBuilder private func fields(_ p: AIProvider) -> some View {
         if p.isCommandLine {
-            LabeledContent("命令") { Text(p.commandURL?.path ?? "没有找到，请先安装").foregroundStyle(p.commandURL == nil ? .red : .secondary) }
+            let found = p.commandURL(custom: prefs.commandPaths[p.rawValue] ?? "")
+            LabeledContent("命令") {
+                Text(found?.path ?? (shellReady ? "没有找到，请安装，或在下面填它的路径" : "正在找…")).foregroundStyle(found == nil && shellReady ? .red : .secondary).textSelection(.enabled)
+            }
+            TextField("命令路径", text: binding(\.commandPaths, p, ""), prompt: Text("一般留空"))
         } else {
             TextField("接口地址", text: binding(\.baseURLs, p, p.defaultBaseURL), prompt: Text("https://…/v1"))
         }
@@ -218,7 +295,8 @@ private struct AISettings: View {
             SecureField("API 密钥", text: $key, prompt: Text(p.keyRequired ? "粘贴密钥" : "没有可以不填"))
                 .onChange(of: key) { old, new in
                     let clean = new.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if clean != Keychain.read(p.rawValue), !Keychain.write(clean, p.rawValue) { status = ("密钥没有存进钥匙串", false) }
+                    let account = AIEndpoint.keyAccount(p, prefs.baseURL(p))
+                    if clean != Keychain.read(account), !Keychain.write(clean, account) { status = ("密钥没有存进钥匙串", false) }
                 }
         }
         HStack {
@@ -243,7 +321,7 @@ private struct AISettings: View {
     }
 
     private func client(_ p: AIProvider) -> AIClient { AIClient(AIController.endpoint(p)) }
-    private func load() { models = []; status = nil; key = prefs.provider.map { $0.needsKey ? Keychain.read($0.rawValue) : "" } ?? "" }
+    private func load() { models = []; status = nil; key = prefs.provider.map { $0.needsKey ? AIController.key($0) : "" } ?? "" }
     private func run(_ work: @escaping () async throws -> String) {
         busy = true; status = nil
         let provider = prefs.provider

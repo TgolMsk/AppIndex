@@ -21,7 +21,17 @@ final class AIController {
 
     static func endpoint(_ p: AIProvider) -> AIEndpoint {
         let prefs = Preferences.shared
-        return AIEndpoint(provider: p, baseURL: prefs.baseURL(p), model: prefs.model(p), key: p.needsKey ? Keychain.read(p.rawValue) : "")
+        return AIEndpoint(provider: p, baseURL: prefs.baseURL(p), model: prefs.model(p), key: p.needsKey ? key(p) : "", commandPath: prefs.commandPaths[p.rawValue] ?? "")
+    }
+
+    static func key(_ p: AIProvider) -> String {
+        let account = AIEndpoint.keyAccount(p, Preferences.shared.baseURL(p))
+        let value = Keychain.read(account)
+        // 0.1.0 只按服务商存；挪到当前地址名下
+        guard value.isEmpty else { return value }
+        let old = Keychain.read(p.rawValue)
+        if !old.isEmpty, Keychain.write(old, account) { Keychain.write("", p.rawValue) }
+        return old
     }
 
     var configured: Bool { Preferences.shared.provider.map { Self.endpoint($0).missing == nil } ?? false }

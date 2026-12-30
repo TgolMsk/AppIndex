@@ -52,12 +52,13 @@ enum Snapshot {
                 if scene == "preview", let reply = d.string(forKey: "reply").flatMap({ try? String(contentsOfFile: $0, encoding: .utf8) }) {
                     do { ai.setPhase(.preview(try organizer.proposal(from: reply))) } catch { print(error.localizedDescription) }
                 }
-                if scene == "live" || scene == "live-apply" {
+                if scene == "live" || scene == "live-apply" || scene == "notice" {
                     // 走完整流程：真的发请求，等结果
                     ai.start()
                     while case .running = ai.phase { try? await Task.sleep(for: .milliseconds(50)) }
                     if scene == "live-apply" { ai.apply() }
                 }
+                if scene == "preview" || scene == "live" { model.reviewing = true }
                 if scene == "running" { ai.setPhase(.running(count: 139, since: .now)) }
                 if scene == "failed" { ai.setPhase(.failed("密钥不对，或没有权限（401）")) }
                 if scene == "select" { model.step(dx: 0, dy: 1); model.step(dx: 0, dy: 1) }

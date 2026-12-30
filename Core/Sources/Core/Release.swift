@@ -3,7 +3,7 @@ import Foundation
 import Security
 
 /// GitHub 上的一个发布版本
-public struct Release: Sendable, Equatable {
+public struct Release: Codable, Sendable, Equatable {
     public var version: String
     public var notes: String
     public var download: URL
@@ -52,7 +52,8 @@ public struct Release: Sendable, Equatable {
             request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
             let (data, response) = try await session.data(for: request)
             switch (response as? HTTPURLResponse)?.statusCode {
-            case 200: if let r = parse(data) { return r }
+            // 最新版本里没有安装包（例如只发了源码），不能当成有更新
+            case 200: return parse(data)
             case 404: return nil
             default: break
             }

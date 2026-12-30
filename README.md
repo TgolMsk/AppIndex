@@ -10,8 +10,11 @@ A fast, category-first app launcher for macOS 26, with pinyin search and AI-assi
 
 - **快速打开**：图标缓存成一个位图文件，直接映射进内存。在 M4 上，142 个应用从按下快捷键到显示约 30 毫秒
 - **自动分类**：内置常见应用的对照表，其余按系统分类归类；可以拖动应用改分类，也可以自建分类
-- **搜索**：支持中文、全拼、首字母、混拼和英文缩写，例如 `wx` 找到微信，`vsc` 找到 Visual Studio Code
+- **搜索**：支持中文、全拼、首字母、混拼和英文缩写，例如 `wx` 找到微信，`vsc` 找到 Visual Studio Code；常用的排在前面
+- **键盘**：方向键选择，回车打开，⌘1 到 ⌘8 打开常用应用
 - **AI 整理**：先看改动清单，可以逐项取消，确认后才生效，之后还能撤销
+- **多种呼出方式**：全局快捷键、屏幕角，或 F4 键
+- **整理应用**：右键移到废纸篓、固定到常用、隐藏
 - **应用内更新**：从 GitHub Releases 下载，安装前核对开发者签名
 
 ![搜索](docs/search.png)
@@ -22,7 +25,7 @@ A fast, category-first app launcher for macOS 26, with pinyin search and AI-assi
 
 1. 从 [Releases](https://github.com/TgolMsk/AppIndex/releases/latest) 下载 `AppIndex-版本号.zip` 并解压
 2. 把「索引」拖进「应用程序」文件夹，然后打开
-3. 之后按 <kbd>⌥</kbd> <kbd>`</kbd> 打开面板，快捷键可以在设置里改
+3. 之后按 <kbd>⌥</kbd> <kbd>`</kbd> 打开面板，快捷键可以在设置里改，也可以在设置里开启屏幕角或 F4 键
 
 第一次打开要花几秒准备图标，之后不用再等。
 
@@ -39,7 +42,8 @@ A fast, category-first app launcher for macOS 26, with pinyin search and AI-assi
 ## 隐私
 
 - 只有点「AI 整理」或「测试连接」时才会请求 AI 服务。整理时发送应用名称、标识、系统分类、现有的分类名称和你写的补充要求，不发送文件路径和使用记录
-- API 密钥存在系统钥匙串里
+- API 密钥存在系统钥匙串里，只发给填写时的那个接口地址
+- F4 键呼出需要辅助功能权限。开启后索引只拦截 F4 这一个键，不记录任何按键
 - 每天访问一次 GitHub 检查更新，可以在设置里关掉
 - 没有统计和上报
 

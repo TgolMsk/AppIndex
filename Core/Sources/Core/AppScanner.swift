@@ -75,7 +75,13 @@ public enum AppScanner {
     }
 
     /// 同名应用（例如两个版本的 IDLE）补上所在文件夹
-    static func disambiguate(_ apps: [AppRecord]) -> [AppRecord] {
+    static func disambiguate(_ input: [AppRecord]) -> [AppRecord] {
+        let copies = Dictionary(grouping: input.filter { !$0.bundleID.isEmpty }, by: \.bundleID).filter { $0.value.count > 1 }
+        let apps = input.map { app in
+            var copy = app
+            copy.duplicate = copies[app.bundleID] == nil ? nil : true
+            return copy
+        }
         let repeated = Dictionary(grouping: apps, by: \.name).filter { $0.value.count > 1 }
         guard !repeated.isEmpty else { return apps }
         return apps.map { app in

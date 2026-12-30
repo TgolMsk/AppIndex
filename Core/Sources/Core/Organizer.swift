@@ -30,6 +30,10 @@ public struct Organizer: Sendable {
         public var assignments: [String: String]
         /// 发出去但 AI 漏掉的应用，保持原样
         public var skipped: [String]
+        /// 发起整理时的状态，应用时用来认出这之后的手动修改
+        public var base: LibraryState
+        /// 内置分类 → 新分类
+        public var fallbacks: [String: String]
     }
 
     public let state: LibraryState
@@ -40,8 +44,8 @@ public struct Organizer: Sendable {
         self.state = state; self.options = options
         var seen = Set<String>()
         self.apps = apps.filter { app in
-            guard !state.hidden.contains(app.key), seen.insert(app.key).inserted else { return false }
-            return !(options.keepManual && state.assignments[app.key]?.source == .manual)
+            guard !state.isHidden(app), seen.insert(app.key).inserted else { return false }
+            return !(options.keepManual && state.assignment(for: app)?.source == .manual)
         }
     }
 
@@ -100,7 +104,7 @@ public struct Organizer: Sendable {
               let root = (try? JSONSerialization.jsonObject(with: Data(reply[a...b].utf8))) as? [String: Any],
               let groups = root["categories"] as? [[String: Any]] else { throw AIError("模型返回的内容看不懂，请重试或换一个模型") }
 
-        let byName = Dictionary(state.categories.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
+        let byName = Dictionary((state.categories + [Builtin.other]).map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
         var categories: [AppCategory] = options.redesign ? [] : state.categories
         var assigned: [String: String] = [:]
         for g in groups {
@@ -135,24 +139,84 @@ public struct Organizer: Sendable {
             return from == to ? nil : Change(key: app.key, path: app.path, name: app.name, from: oldNames[from] ?? "", to: newNames[to] ?? "")
         }
         return Proposal(categories: categories, changes: changes, assignments: assigned,
-                        skipped: apps.filter { assigned[$0.key] == nil }.map(\.name))
+                        skipped: apps.filter { assigned[$0.key] == nil }.map(\.name),
+                        base: state, fallbacks: options.redesign ? fallbacks(assigned, categories) : [:])
     }
 
-    /// 应用方案；rejected 里的应用保持原来的分类
+    /// 内置分类不在新方案里时，看原本归它的应用现在大多去了哪里
+    private func fallbacks(_ assigned: [String: String], _ categories: [AppCategory]) -> [String: String] {
+        let kept = Set(categories.map(\.id))
+        var votes: [String: [String: Int]] = [:]
+        for app in apps {
+            guard let to = assigned[app.key], kept.contains(to),
+                  let builtin = Builtin.apps[app.bundleID] ?? Builtin.systemCategories[app.systemCategory], !kept.contains(builtin) else { continue }
+            votes[builtin, default: [:]][to, default: 0] += 1
+        }
+        return votes.compactMapValues { $0.max { ($0.value, $1.key) < ($1.value, $0.key) }?.key }
+    }
+
+    /// 应用方案。以现在的状态为底合并：整理期间手动改过的分类和归属保持不动；rejected 里的应用也不动
     public static func apply(_ p: Proposal, rejecting rejected: Set<String>, to state: LibraryState, apps: [AppRecord]) -> LibraryState {
+        let base = Dictionary(p.base.categories.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let current = Dictionary(state.categories.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let proposed = Set(p.categories.map(\.id))
+        // 用户删掉的不复活，改过的名字用现在的。整理期间拖动过顺序就以现在的顺序为准，否则按方案排
+        let kept = p.base.categories.map(\.id).filter { current[$0] != nil }
+        let reordered = state.categories.map(\.id).filter { base[$0] != nil } != kept
+        var categories: [AppCategory]
+        if reordered {
+            categories = state.categories + p.categories.filter { base[$0.id] == nil && current[$0.id] == nil }
+        } else {
+            categories = p.categories.compactMap { c in current[c.id] ?? (base[c.id] == nil ? c : nil) }
+            categories += state.categories.filter { !proposed.contains($0.id) }
+        }
         var next = state
-        next.categories = p.categories
-        for (key, category) in p.assignments where !rejected.contains(key) {
+        next.categories = categories
+        if !p.fallbacks.isEmpty { next.fallbacks = (state.fallbacks ?? [:]).merging(p.fallbacks) { $1 } }
+
+        let valid = Set(categories.map(\.id) + [Builtin.other.id])
+        var applied = Set<String>()
+        for (key, category) in p.assignments where !rejected.contains(key) && valid.contains(category) {
+            guard state.assignments[key] == p.base.assignments[key] else { continue }
             next.assignments[key] = Assignment(categoryID: category, source: .ai)
+            applied.insert(key)
         }
-        // 没动的应用要保住现在的分类，哪怕那个分类不在新方案里
-        // 隐藏的应用除外，不然会留下看起来是空的分类
-        for app in apps where !state.hidden.contains(app.key) && (p.assignments[app.key] == nil || rejected.contains(app.key)) {
-            let current = state.categoryID(for: app)
-            guard current != Builtin.other.id else { continue }
-            if state.assignments[app.key] == nil { next.assignments[app.key] = Assignment(categoryID: current, source: .ai) }
-            if !next.categories.contains(where: { $0.id == current }), let c = state.categories.first(where: { $0.id == current }) { next.categories.append(c) }
+        // 没动的应用要留在现在的分类里
+        for app in apps where !state.isHidden(app) && !applied.contains(app.key) {
+            let now = state.categoryID(for: app)
+            if now != next.categoryID(for: app) { next.assignments[app.key] = Assignment(categoryID: now, source: .ai) }
         }
+        // 方案里去掉的旧分类空了才删；新分类没人进就不加
+        let used = Set(apps.filter { !next.isHidden($0) }.map { next.categoryID(for: $0) })
+        // 只有手动放进去的记录能留住一个空分类；AI 记在已卸载、已隐藏应用上的不算
+        let referenced = Set(next.assignments.values.filter { $0.source == .manual }.map(\.categoryID))
+        next.categories.removeAll { c in
+            guard !used.contains(c.id), !referenced.contains(c.id) else { return false }
+            if current[c.id] == nil { return true }
+            return !proposed.contains(c.id) && base[c.id]?.name == c.name
+        }
+        return next
+    }
+
+    /// 撤销一次整理：只回退当时改动、之后又没再动过的部分
+    public static func revert(_ state: LibraryState, before: LibraryState, after: LibraryState) -> LibraryState {
+        var next = state
+        for key in Set(before.assignments.keys).union(after.assignments.keys)
+        where before.assignments[key] != after.assignments[key] && state.assignments[key] == after.assignments[key] {
+            next.assignments[key] = before.assignments[key]
+        }
+        let old = Set(before.categories.map(\.id)), new = Set(after.categories.map(\.id))
+        let newNames = Dictionary(after.categories.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
+        let referenced = Set(next.assignments.values.map(\.categoryID))
+        next.categories.removeAll { !old.contains($0.id) && new.contains($0.id) && newNames[$0.id] == $0.name && !referenced.contains($0.id) }
+        let restored = before.categories.filter { c in !new.contains(c.id) && !next.categories.contains { $0.id == c.id } }
+        next.categories += restored
+        // 用户没有重新排过序，就把原来的顺序也还原
+        if state.categories.map(\.id) == after.categories.map(\.id) {
+            let order = Dictionary(before.categories.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
+            next.categories = next.categories.enumerated().sorted { (order[$0.element.id] ?? 1000 + $0.offset) < (order[$1.element.id] ?? 1000 + $1.offset) }.map(\.element)
+        }
+        if state.fallbacks == after.fallbacks { next.fallbacks = before.fallbacks }
         return next
     }
 }

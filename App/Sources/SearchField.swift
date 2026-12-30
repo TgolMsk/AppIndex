@@ -33,7 +33,10 @@ struct SearchField: NSViewRepresentable {
         }
         @objc private func focus() {
             window?.makeFirstResponder(self)
-            (currentEditor() as? NSTextView)?.insertionPointColor = NSColor(Theme.red)
+            guard let editor = currentEditor() as? NSTextView else { return }
+            editor.insertionPointColor = NSColor(Theme.red)
+            // 拼音输入法下第一个回车只是上屏字母。名称本来就支持拼音搜索，这里临时切到英文，关掉面板自动还原
+            editor.inputContext?.allowedInputSourceLocales = Preferences.shared.englishInput ? [NSAllRomanInputSourcesLocaleIdentifier] : nil
         }
     }
 
@@ -51,10 +54,10 @@ struct SearchField: NSViewRepresentable {
             switch s {
             case #selector(NSResponder.moveUp(_:)): model.step(dx: 0, dy: -1)
             case #selector(NSResponder.moveDown(_:)): model.step(dx: 0, dy: 1)
-            case #selector(NSResponder.moveLeft(_:)): model.step(dx: -1, dy: 0)
-            case #selector(NSResponder.moveRight(_:)): model.step(dx: 1, dy: 0)
-            case #selector(NSResponder.insertTab(_:)): model.step(dx: 1, dy: 0)
-            case #selector(NSResponder.insertBacktab(_:)): model.step(dx: -1, dy: 0)
+            case #selector(NSResponder.moveLeft(_:)): return model.step(dx: -1, dy: 0)
+            case #selector(NSResponder.moveRight(_:)): return model.step(dx: 1, dy: 0)
+            case #selector(NSResponder.insertTab(_:)): model.tab(1)
+            case #selector(NSResponder.insertBacktab(_:)): model.tab(-1)
             case #selector(NSResponder.insertNewline(_:)): model.openSelection()
             case #selector(NSResponder.cancelOperation(_:)): model.escape()
             default: return false

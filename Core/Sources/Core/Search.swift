@@ -6,6 +6,17 @@ public struct SearchHit: Sendable, Equatable {
     public var matched: Set<Int>
 }
 
+/// 匹配得好不好和用得多不多一起决定顺序
+public enum SearchRanking {
+    /// match 是匹配分；usage 是系统记录的使用次数；opened 是在索引里打开的次数；
+    /// remembered 表示上次搜同一个词时选的就是它
+    public static func score(match: Int, usage: Int, topUsage: Int, opened: Int, remembered: Bool) -> Int {
+        // 开方是因为次数差距很大（几万次对几次），直接按比例只有最常用的那个有分
+        let frequent = Int((40 * (Double(usage) / Double(max(1, topUsage))).squareRoot()).rounded())
+        return match + frequent + min(24, opened * 8) + (remembered ? 100 : 0)
+    }
+}
+
 /// 预先算好拼音的名称。支持中文、全拼、首字母、混拼和英文单词首字母
 public struct SearchName: Sendable {
     struct Unit: Sendable { var char: Character; var syllables: [String]; var wordStart: Bool; var isSpace: Bool }
@@ -40,9 +51,13 @@ public struct SearchName: Sendable {
         return s.isEmpty ? [] : [s]
     }
 
+    /// 查询词统一成小写半角字母数字。输入法组字时会带空格或撇号（w'x），也可能打出全角字母
+    public static func normalize(_ query: String) -> String {
+        (query.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? query).lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+
     public func match(_ query: String) -> SearchHit? {
-        // 输入法组字时会带空格或撇号，例如 w'x
-        let q = Array(query.lowercased().filter { $0.isLetter || $0.isNumber })
+        let q = Array(Self.normalize(query))
         guard !q.isEmpty else { return nil }
         var best: SearchHit?
         for start in units.indices where !units[start].isSpace {
